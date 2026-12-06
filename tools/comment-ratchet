@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refuse increases in staged or commit-range Python and shell comment counts."""
+"""Refuse increases in staged or commit-range source comment counts."""
 
 import argparse
 import hashlib
@@ -16,7 +16,7 @@ import tokenize
 REGULAR_FILE_MODES = {b"100644", b"100755"}
 EXCLUDED_DIRS = {
     "out", "backup", "backups", "vendor", "vendors", "vendored",
-    "third_party", "third-party", "node_modules", "__pycache__",
+    "third_party", "third-party", "node_modules", "__pycache__", "dist", "build",
 }
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "ash"}
 PYTHON = re.compile(r"python(?:[23](?:\.\d+)?)?\Z")
@@ -54,6 +54,7 @@ HEREDOC = re.compile(
 CASE_WORD = re.compile(r"(?:case|esac)(?=$|[ \t\n;|&<>()])")
 COMMAND_BOUNDARY = re.compile(r"(?m)(?:^|[;({)]|&&|\|\||\bthen|\belse|\bdo)[ \t]*$")
 HEREDOC_PART = re.compile(r"'([^']*)'|\"([^\"]*)\"|\\(.)|([^\\'\"]+)")
+SOURCE_WORD = re.compile(r"[\w$]+")
 PROPOSAL_COPY = re.compile(r"head-boss/proposals/([^/]+)/(?:staged|live-copy)/(.+)")
 
 
@@ -76,6 +77,12 @@ def staged_changes(*revisions):
 
 
 def source_language(path, data):
+    if path.suffix in {".js", ".mjs", ".cjs", ".ts"}:
+        return "javascript"
+    if path.suffix in {".jsx", ".tsx"}:
+        return "jsx"
+    if path.suffix in {".css", ".scss", ".liquid"}:
+        return path.suffix[1:]
     if path.suffix in {".py", ".pyw"}:
         return "python"
     if path.suffix in {".sh", ".bash", ".zsh", ".ksh", ".dash", ".ash"}:
@@ -205,7 +212,222 @@ def shell_comments(source):
         index += 1
 
 
+def quoted_end(source, index):
+    quote = source[index]
+    index += 1
+    while index < len(source):
+        if source[index] == "\\":
+            index += 2
+        elif source[index] == quote:
+            return index + 1
+        else:
+            index += 1
+    return index
+
+
+def web_spans(source, language):
+    javascript = language in {"javascript", "jsx"}
+
+    def markup(index):
+        depth = 0
+        while index < len(source):
+            if source[index] == "{":
+                index = yield from walk(index + 1, "}")
+            elif source[index] == "<":
+                closing = source.startswith("</", index)
+                depth += -1 if closing else 1
+                index += 1
+                while index < len(source) and source[index] != ">":
+                    if source[index] in "\"'":
+                        index = quoted_end(source, index)
+                    elif source[index] == "{":
+                        index = yield from walk(index + 1, "}")
+                    else:
+                        index += 1
+                if source[index - 1:index] == "/":
+                    depth -= 1
+                index += 1
+                if depth <= 0:
+                    return index
+            else:
+                index += 1
+        return index
+
+    def walk(index, end=""):
+        expression = True
+        previous = ""
+        parens = []
+        while index < len(source):
+            char = source[index]
+            pair = source[index:index + 2]
+            if char.isspace():
+                index += 1
+                continue
+            if char == end:
+                return index + 1
+            if javascript and index == 0 and pair == "#!":
+                stop = source.find("\n", index)
+                stop = len(source) if stop < 0 else stop
+                yield index, stop, source[index:stop]
+                index = stop
+                continue
+            if pair == "/*" or (pair == "//" and language != "css"):
+                stop = source.find("*/" if pair == "/*" else "\n", index + 2)
+                stop = len(source) if stop < 0 else stop + (2 if pair == "/*" else 0)
+                yield index, stop, source[index + 2:stop - 2 if pair == "/*" and source[stop - 2:stop] == "*/" else stop]
+                index = stop
+                continue
+            if char in "\"'":
+                index = quoted_end(source, index)
+                expression = False
+                continue
+            if not javascript and source[index:index + 4].lower() == "url(":
+                index += 4
+                while index < len(source) and source[index] != ")":
+                    if source[index] in "\"'":
+                        index = quoted_end(source, index)
+                    else:
+                        index += 2 if source[index] == "\\" else 1
+                index += 1
+                continue
+            if javascript and char == "`":
+                index += 1
+                while index < len(source):
+                    if source[index] == "\\":
+                        index += 2
+                    elif source[index] == "`":
+                        index += 1
+                        break
+                    elif source.startswith("${", index):
+                        index = yield from walk(index + 2, "}")
+                    else:
+                        index += 1
+                expression = False
+                continue
+            if javascript and char == "/" and expression:
+                index += 1
+                character_class = False
+                while index < len(source):
+                    current = source[index]
+                    if current == "\\":
+                        index += 2
+                        continue
+                    if current == "/" and not character_class:
+                        index += 1
+                        while index < len(source) and source[index].isalpha():
+                            index += 1
+                        break
+                    if current in "\r\n":
+                        break
+                    if current == "[":
+                        character_class = True
+                    elif current == "]":
+                        character_class = False
+                    index += 1
+                expression = False
+                continue
+            if (language == "jsx" and char == "<" and expression
+                    and re.match(r"[A-Za-z>]", source[index + 1:index + 2])
+                    and not re.match(r"<[\w$]+\s*(?:,|extends\b)[^<>]*>\s*\(", source[index:])):
+                index = yield from markup(index)
+                expression = False
+                continue
+            if javascript and char == "{":
+                index = yield from walk(index + 1, "}")
+                expression = previous in {"", ")", ";", "else", "=>"}
+                continue
+            word = SOURCE_WORD.match(source, index)
+            if word:
+                expression = previous != "." and (
+                    word[0] in {"return", "throw", "case", "delete", "void", "typeof", "new", "in", "yield", "await", "else", "do", "instanceof"}
+                    or (word[0] == "of" and "for" in parens)
+                )
+                previous = word[0]
+                index += len(previous)
+                continue
+            if char == "(":
+                parens.append(previous if previous in {"if", "while", "for", "with", "switch", "catch"} else "")
+                expression = True
+            elif char == ")":
+                expression = bool(parens.pop()) if parens else False
+            elif pair in {"++", "--"}:
+                index += 2
+                continue
+            else:
+                expression = char not in "]}."
+            previous = char
+            index += 1
+        return index
+
+    yield from walk(0)
+
+
+def liquid_spans(source):
+    index = 0
+    while index < len(source):
+        start = index
+        if source.startswith("<!--", index):
+            stop = source.find("-->", index + 4)
+            stop = len(source) if stop < 0 else stop + 3
+            yield start, stop, source[index + 4:stop - 3]
+            index = stop
+        elif source.startswith(("{%", "{{"), index):
+            closer = "%}" if source[index + 1] == "%" else "}}"
+            index += 2
+            inline = closer == "%}" and re.match(r"-?\s*#", source[index:])
+            while index < len(source) and not source.startswith(closer, index):
+                index = quoted_end(source, index) if not inline and source[index] in "\"'" else index + 1
+            body = source[start + 2:index].strip().strip("-").strip()
+            index = min(len(source), index + 2)
+            if closer == "%}" and body in {"comment", "raw"}:
+                match = re.search(r"{%\-?\s*end" + body + r"\s*\-?%}", source[index:])
+                stop = index + match.end() if match else len(source)
+                if body == "comment":
+                    yield start, stop, source[index:index + match.start() if match else stop]
+                index = stop
+            elif closer == "%}" and body.startswith("#"):
+                yield start, index, body[1:]
+        elif source[index] == "<" and re.match(r"/?[A-Za-z]", source[index + 1:]):
+            index += 1
+            while index < len(source) and source[index] != ">":
+                index = quoted_end(source, index) if source[index] in "\"'" else index + 1
+            index += 1
+        else:
+            index += 1
+
+
+def web_comments(language, source):
+    spans = liquid_spans(source) if language == "liquid" else web_spans(source, language)
+    header = True
+    previous = 0
+    records = []
+    for start, stop, body in spans:
+        row = source.count("\n", 0, start) + 1
+        column = start - source.rfind("\n", 0, start) - 1
+        header = header and not source[previous:start].strip()
+        lines = ["# " + line.strip().lstrip("*").strip() for line in body.splitlines() if line.strip().strip("*").strip()]
+        records.append((row, column, start, stop, lines, header))
+        previous = stop
+    license_rows = [row for row, _, _, _, lines, header in records if header and lines and all(LICENSE.match(line) for line in lines)]
+    seen = set()
+    for row, column, start, stop, lines, header in records:
+        ship = SHIPPING.match(lines[0]) if lines and header and column == 0 else None
+        exempt = bool(
+            (lines and PRAGMA.match(lines[0]))
+            or row in license_rows
+            or (header and not lines and license_rows and license_rows[0] < row < license_rows[-1])
+            or (start == 0 and source.startswith("#!"))
+            or (ship and ship[1] not in seen)
+        )
+        if ship:
+            seen.add(ship[1])
+        yield row, column, source[start:stop], exempt
+
+
 def comments(language, data):
+    if language not in {"python", "shell"}:
+        yield from web_comments(language, data.decode("utf-8", "surrogateescape"))
+        return
     if language == "python":
         tokens = tokenize.tokenize(io.BytesIO(data).readline)
         hits = ((tok.start[0], tok.start[1], tok.string) for tok in tokens if tok.type == tokenize.COMMENT)
@@ -299,7 +521,7 @@ def live_count(path):
 
 def data_count(path, data):
     language = source_language(path, data)
-    if language is None:
+    if language is None or any(len(line) > 1000 for line in data.decode("utf-8", "surrogateescape").splitlines()):
         return 0
     try:
         return sum(not exempt for _, _, _, exempt in comments(language, data))
