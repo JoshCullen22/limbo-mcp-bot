@@ -296,3 +296,5 @@ function getCurrentWeek() {
 //                                  LOGIN
 // =========================================================================
 client.login(BOT_TOKEN);
+
+// ratchet red test
