@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Refuse increases in staged or commit-range Python and shell comment counts."""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tokenize
+
+
+REGULAR_FILE_MODES = {b"100644", b"100755"}
+EXCLUDED_DIRS = {
+    "out", "backup", "backups", "vendor", "vendors", "vendored",
+    "third_party", "third-party", "node_modules", "__pycache__",
+}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "ash"}
+PYTHON = re.compile(r"python(?:[23](?:\.\d+)?)?\Z")
+ENCODING = re.compile(r"^#.*?coding[:=][ \t]*[-\w.]+")
+PRAGMA = re.compile(r"^#\s*(?:ponytail:|type:|noqa(?:\b|:))")
+SHIPPING = re.compile(r"^# (auto-ship|approved-run|author|undo): ")
+LICENSE = re.compile(
+    r"^#\s*(?:SPDX-(?:License-Identifier|FileCopyrightText):|Copyright\b\s*(?:\(c\)\s*)?\d{4}|"
+    r"Licensed under\b|Permission is hereby granted\b|The above copyright notice\b|"
+    r"This program is free software\b|This program is distributed\b|"
+    r"You should have received a copy\b|THE SOFTWARE IS PROVIDED\b|"
+    r"of this software and associated documentation files\b|"
+    r"in the Software without restriction\b|without limitation the rights to use\b|"
+    r"copies of the Software\b|subject to the following conditions\b|"
+    r"and this permission notice shall be included in\b|"
+    r"all copies or substantial portions of the Software\b|"
+    r"IMPLIED, INCLUDING BUT NOT LIMITED TO\b|"
+    r"FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT\b|"
+    r"AUTHORS OR COPYRIGHT HOLDERS BE LIABLE\b|"
+    r"LIABILITY, WHETHER IN AN ACTION OF CONTRACT\b|"
+    r"OUT OF OR IN CONNECTION WITH THE SOFTWARE\b|SOFTWARE\.$|"
+    r"you may not use this file except in compliance\b|"
+    r"You may obtain a copy of the License at\b|"
+    r"https?://www\.apache\.org/licenses/LICENSE-2\.0\s*$|"
+    r"Unless required by applicable law or agreed to in writing\b|"
+    r"distributed under the License is distributed on an\b|"
+    r"WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND\b|"
+    r"See the License for the specific language governing\b|"
+    r"limitations under the License\b)",
+    re.IGNORECASE,
+)
+HEREDOC = re.compile(
+    r"<<(?P<tabs>-?)[ \t]*(?P<word>(?:'[^'\n]*'|\"[^\"\n]*\"|\\[^\n]|[^ \t\n;|&()<>\\'\"])+)"
+)
+CASE_WORD = re.compile(r"(?:case|esac)(?=$|[ \t\n;|&<>()])")
+COMMAND_BOUNDARY = re.compile(r"(?m)(?:^|[;({)]|&&|\|\||\bthen|\belse|\bdo)[ \t]*$")
+HEREDOC_PART = re.compile(r"'([^']*)'|\"([^\"]*)\"|\\(.)|([^\\'\"]+)")
+PROPOSAL_COPY = re.compile(r"head-boss/proposals/([^/]+)/(?:staged|live-copy)/(.+)")
+
+
+def git(*args):
+    return subprocess.run(["git", *args], capture_output=True, check=True).stdout
+
+
+def staged_changes(*revisions):
+    records = git(
+        "diff", *(revisions or ("--cached",)), "--raw", "-z", "--no-abbrev", "--no-renames",
+        "--no-relative", "--ita-invisible-in-index", "--diff-filter=AMT", "--",
+    ).split(b"\0")
+    for metadata, filename in zip(records[::2], records[1::2]):
+        old_mode, new_mode, old_oid, new_oid, _ = metadata[1:].split()
+        path = Path(os.fsdecode(filename))
+        if new_mode not in REGULAR_FILE_MODES or EXCLUDED_DIRS.intersection(path.parts[:-1]):
+            continue
+        if new_oid != old_oid:
+            yield path, old_oid if old_mode in REGULAR_FILE_MODES else None, new_oid
+
+
+def source_language(path, data):
+    if path.suffix in {".py", ".pyw"}:
+        return "python"
+    if path.suffix in {".sh", ".bash", ".zsh", ".ksh", ".dash", ".ash"}:
+        return "shell"
+    if not data.startswith(b"#!"):
+        return None
+    words = data.partition(b"\n")[0][2:].decode("utf-8", "replace").split()
+    if not words:
+        return None
+    interpreter = Path(words[0]).name
+    if interpreter == "env":
+        interpreter = next(
+            (Path(word).name for word in words[1:] if not word.startswith("-") and "=" not in word),
+            "",
+        )
+    if PYTHON.fullmatch(interpreter):
+        return "python"
+    if interpreter in SHELLS:
+        return "shell"
+    return None
+
+
+def shell_comments(source):
+    """Yield the position and text of each shell comment outside quoted data."""
+    frames = [("", True)]
+    heredocs = []
+    cases = {}
+    row = 1
+    line_start = 0
+    index = 0
+    while index < len(source):
+        char = source[index]
+        closer, at_word_start = frames[-1]
+        pair = source[index:index + 2]
+
+        if char == "\n":
+            row += 1
+            line_start = index + 1
+            if closer not in {"'", "$'", '"', "}", "))"}:
+                frames[-1] = (closer, True)
+                for delimiter, strip_tabs in heredocs:
+                    while line_start < len(source):
+                        end = source.find("\n", line_start)
+                        index = len(source) if end == -1 else end
+                        line = source[line_start:index]
+                        row += 1
+                        line_start = index + 1
+                        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                            break
+                heredocs.clear()
+        elif char == "\\" and closer != "'":
+            if pair == "\\\n":
+                row += 1
+                line_start = index + 2
+            else:
+                frames[-1] = (closer, False)
+            index += 1
+        elif closer == "'" or closer == "$'":
+            if char == "'":
+                frames.pop()
+        elif closer and source.startswith(closer, index) and not (closer == ")" and cases.get(len(frames))):
+            frames.pop()
+            index += len(closer) - 1
+        elif pair == "$(" and closer != "))":
+            frames[-1] = (closer, False)
+            if source.startswith("$((", index):
+                frames.append(("))", False))
+                index += 2
+            else:
+                frames.append((")", True))
+                index += 1
+        elif pair == "${":
+            frames[-1] = (closer, False)
+            frames.append(("}", False))
+            index += 1
+        elif char == "\x60":
+            frames[-1] = (closer, False)
+            frames.append(("\x60", True))
+        elif closer == '"':
+            pass
+        elif pair == "$'":
+            frames[-1] = (closer, False)
+            frames.append(("$'", False))
+            index += 1
+        elif char in {"'", '"'}:
+            frames[-1] = (closer, False)
+            frames.append((char, False))
+        elif closer in {"}", "))"}:
+            pass
+        elif (
+            at_word_start
+            and (keyword := CASE_WORD.match(source, index))
+            and COMMAND_BOUNDARY.search(source, line_start, index)
+        ):
+            depth = len(frames)
+            cases[depth] = max(0, cases.get(depth, 0) + (1 if keyword[0] == "case" else -1))
+            index = keyword.end() - 1
+            frames[-1] = (closer, False)
+        elif char == "#" and at_word_start:
+            end = source.find("\n", index)
+            end = len(source) if end == -1 else end
+            yield row, index - line_start, source[index:end]
+            index = end - 1
+        elif source.startswith("<<<", index):
+            frames[-1] = (closer, True)
+            index += 2
+        elif pair == "<<":
+            match = HEREDOC.match(source, index)
+            if match:
+                delimiter = "".join(
+                    next(part for part in parts if part)
+                    for parts in HEREDOC_PART.findall(match["word"])
+                    if any(parts)
+                )
+                heredocs.append((delimiter, bool(match["tabs"])))
+                index = match.end() - 1
+            frames[-1] = (closer, True)
+        elif pair == "((":
+            frames[-1] = (closer, False)
+            frames.append(("))", False))
+            index += 1
+        elif char == "(":
+            frames[-1] = (closer, True)
+            frames.append((")", True))
+        else:
+            frames[-1] = (closer, char in " \t;|&<>()")
+        index += 1
+
+
+def comments(language, data):
+    if language == "python":
+        tokens = tokenize.tokenize(io.BytesIO(data).readline)
+        hits = ((tok.start[0], tok.start[1], tok.string) for tok in tokens if tok.type == tokenize.COMMENT)
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+    else:
+        hits = shell_comments(data.decode("utf-8", "surrogateescape"))
+        encoding = "utf-8"
+    lines = data.decode(encoding, "surrogateescape").split("\n")
+
+    header_end = 0
+    for line in lines:
+        if line.strip() and not line.lstrip().startswith("#"):
+            break
+        header_end += 1
+
+    license_rows = [row for row in range(1, header_end + 1) if LICENSE.match(lines[row - 1].lstrip())]
+    encoding_line_limit = 2 if not lines[0].strip() or lines[0].lstrip().startswith("#") else 1
+    seen = set()
+    for row, column, content in hits:
+        ship = SHIPPING.match(content) if row <= header_end and column == 0 else None
+        exempt = (
+            (row == 1 and column == 0 and content.startswith("#!"))
+            or (language == "python" and row <= encoding_line_limit and
+                not lines[row - 1][:column].strip() and bool(ENCODING.match(content)))
+            or bool(PRAGMA.match(content))
+            or row in license_rows
+            or bool(ship and ship.group(1) not in seen)
+            or (content.strip() == "#" and bool(license_rows) and license_rows[0] < row < license_rows[-1])
+        )
+        if ship:
+            seen.add(ship.group(1))
+        yield row, column, content, exempt
+
+
+def comment_count(path, oid):
+    if oid is None:
+        return 0
+    return data_count(path, git("cat-file", "blob", oid))
+
+
+def staged_sha(path):
+    """sha256 of the index copy of path, or None when it is not staged."""
+    try:
+        return hashlib.sha256(git("cat-file", "blob", ":" + path)).hexdigest()
+    except subprocess.CalledProcessError:
+        return None
+
+
+def live_file(package, rest):
+    """The live file a proposal copies, and the shas it must match (None: unbound <repo>/<rest>); None when unusable."""
+    folder = f"head-boss/proposals/{package}"
+    try:
+        manifest = json.loads(git("cat-file", "blob", f":{folder}/manifest.json"))
+        entries = [entry for entry in manifest["files"] if entry.get("new") == "staged/" + rest]
+        target = Path(entries[0]["target"]).expanduser() if entries else None
+    except (subprocess.CalledProcessError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        target = None
+    root = Path(os.fsdecode(git("rev-parse", "--show-toplevel").strip()))
+    if target is None:
+        return root / rest, None
+    target = target.resolve()
+    roots = (root.resolve(), (Path.home() / ".openclaw").resolve())
+    if not (target.as_posix().endswith("/" + rest) and any(target.is_relative_to(base) for base in roots)):
+        return None
+    return target, {str(entries[0].get("pre_sha256")), staged_sha(f"{folder}/live-copy/{rest}")}
+
+
+def live_count(path):
+    """A proposal copy starts from the fewer comments of its live file on disk and at that file's HEAD.
+
+    When the package's manifest names the live file, its disk or HEAD bytes must match the manifest
+    pre_sha256 or the package's live-copy, so the baseline is the file the package was built from.
+    """
+    match = PROPOSAL_COPY.fullmatch(path.as_posix())
+    found = match and live_file(*match.groups())
+    if not found or not found[0].is_file():
+        return 0
+    live, recorded = found
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    head = subprocess.run(["git", "-C", str(live.parent), "show", "HEAD:./" + live.name], capture_output=True, env=env)
+    if head.returncode:
+        return 0
+    disk = live.read_bytes()
+    if recorded is not None and not recorded & {hashlib.sha256(data).hexdigest() for data in (disk, head.stdout)}:
+        return 0
+    try:
+        return min(data_count(live, disk), data_count(live, head.stdout))
+    except ValueError:
+        return 0
+
+
+def data_count(path, data):
+    language = source_language(path, data)
+    if language is None:
+        return 0
+    try:
+        return sum(not exempt for _, _, _, exempt in comments(language, data))
+    except (SyntaxError, UnicodeError, tokenize.TokenError) as exc:
+        raise ValueError(f"cannot tokenize {path}: {exc}") from exc
+
+
+def tree_blob(revision, path):
+    entry = git("ls-tree", "-z", revision, "--", ":(literal)" + str(path))
+    if not entry:
+        return b""
+    metadata = entry.split(b"\t", 1)[0].split()
+    return git("cat-file", "blob", metadata[2]) if metadata[0] in REGULAR_FILE_MODES else b""
+
+
+def allowlist(data):
+    return set(data.decode("utf-8", "surrogateescape").splitlines())
+
+
+def range_live_count(path, base, head):
+    match = PROPOSAL_COPY.fullmatch(path.as_posix())
+    if not match:
+        return 0
+    package, rest = match.groups()
+    folder = f"head-boss/proposals/{package}"
+    root = Path(os.fsdecode(git("rev-parse", "--show-toplevel").strip()))
+    live_path = Path(rest)
+    recorded = None
+    try:
+        manifest = json.loads(tree_blob(head, f"{folder}/manifest.json"))
+        entries = [entry for entry in manifest["files"] if entry.get("new") == "staged/" + rest]
+        target = Path(entries[0]["target"]).expanduser() if entries else None
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        target = None
+    if target is not None:
+        target = target.resolve()
+        if not target.as_posix().endswith("/" + rest) or not target.is_relative_to(root):
+            return 0
+        live_path = target.relative_to(root)
+        recorded = {
+            str(entries[0].get("pre_sha256")),
+            hashlib.sha256(tree_blob(head, f"{folder}/live-copy/{rest}")).hexdigest(),
+        }
+    before, after = (tree_blob(ref, live_path) for ref in (base, head))
+    if recorded is not None and not recorded & {hashlib.sha256(data).hexdigest() for data in (before, after)}:
+        return 0
+    return min(data_count(live_path, before), data_count(live_path, after))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--range", nargs=2, metavar=("BASE", "HEAD"))
+    args = parser.parse_args()
+    try:
+        violations = []
+        revisions = tuple(
+            git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
+            for ref in args.range
+        ) if args.range else ()
+        if revisions:
+            before, after = (allowlist(tree_blob(ref, ".comment-ratchet-allow")) for ref in revisions)
+            growth = after - before
+            if growth:
+                print(".comment-ratchet-allow grew: " + ", ".join(map(repr, sorted(growth))), file=sys.stderr)
+                return 1
+        else:
+            try:
+                after = allowlist(git("cat-file", "blob", ":.comment-ratchet-allow"))
+            except subprocess.CalledProcessError:
+                after = set()
+        for path, old_oid, new_oid in staged_changes(*revisions):
+            if path.as_posix() in after:
+                continue
+            new_count = comment_count(path, new_oid)
+            if new_count == 0:
+                continue
+            live = range_live_count(path, *revisions) if revisions else live_count(path)
+            old_count = max(comment_count(path, old_oid), live)
+            if new_count > old_count:
+                violations.append(f"{path}: {old_count} -> {new_count}")
+    except ValueError as exc:
+        print(f"Comment ratchet skipped: {exc}", file=sys.stderr)
+        return 0
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"Comment ratchet: {exc}", file=sys.stderr)
+        return 1
+    if violations:
+        label = "Range" if revisions else "Staged"
+        print(label + " comment counts increased:\n" + "\n".join(violations), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
