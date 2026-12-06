@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+ratchet="${GROK_JOBS_ROOT:-$HOME/grok-jobs}/bin/comment-ratchet"
+if [ ! -r "$ratchet" ]; then
+    printf '%s\n' 'Grok Jobs comment ratchet is missing. Set GROK_JOBS_ROOT to its checkout.' >&2
+    exit 1
+fi
+exec python3 -I "$ratchet"
